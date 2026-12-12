@@ -1,8 +1,9 @@
 """
 Benjamin Stone
 CSE 163 AD
-Downloads a sample of the project data and saves each dataset as a
-CSV file in the data folder.
+Downloads the project data and saves each dataset as a CSV file in
+the data folder. Steps whose file already exists are skipped, so an
+interrupted download can be restarted where it stopped.
 
 Before running this file, export the FDA orphan drug list from
 https://www.accessdata.fda.gov/scripts/opdlisting/oopd/index.cfm
@@ -10,6 +11,7 @@ https://www.accessdata.fda.gov/scripts/opdlisting/oopd/index.cfm
 data/orphan_designations.xlsx.
 """
 import os
+import socket
 import time
 
 import pandas as pd
@@ -21,19 +23,29 @@ SEC = 'https://data.sec.gov/api/xbrl/frames/us-gaap/' \
       'ResearchAndDevelopmentExpense/USD/CY'
 
 # The SEC asks you to say who you are. Use your own name and email.
-HEADERS = {'User-Agent': 'Your Name your_email@uw.edu'}
-NUM_DRUGS = 1000
+HEADERS = {'User-Agent': 'name email@uw.edu'}
+# Number of ChEMBL drugs to sample. Any number larger than the number
+# of drugs in ChEMBL (about 15,000) keeps every drug.
+NUM_DRUGS = 100000
+# Seconds to wait for a server before giving up and trying again
+TIMEOUT = 60
 
 
 def get_json(url: str) -> dict | None:
     """
     Takes in a url and returns the JSON data at that url as a
     dictionary. Returns None if the page does not exist. If the server
-    is busy, waits 10 seconds and tries again, up to 5 times in all,
-    then raises an Exception.
+    is busy or does not answer within TIMEOUT seconds, waits 10
+    seconds and tries again, up to 5 times in all, then raises an
+    Exception.
     """
     for attempt in range(5):
-        response = requests.get(url, headers=HEADERS)
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        except requests.RequestException:
+            print('  No answer from server, trying again in 10 seconds...')
+            time.sleep(10)
+            continue
         if response.status_code == 404:
             return None
         if response.status_code == 200 and response.text.startswith('{'):
@@ -194,10 +206,23 @@ def download_potency(pairs: list[dict]) -> None:
     Takes in a list of dictionaries with the keys molecule_chembl_id
     and target_chembl_id, and saves every potency result
     (pchembl_value) of each drug against that target to
-    data/potency.csv.
+    data/potency.csv. Progress is saved every 100 pairs to
+    data/potency_partial.csv, so an interrupted download continues
+    where it stopped.
     """
+    columns = ['molecule_chembl_id', 'target_chembl_id', 'pchembl_value',
+               'standard_type', 'pair']
+    start = 0
     rows = []
-    for i in range(len(pairs)):
+    if os.path.exists('data/potency_partial.csv'):
+        partial = pd.read_csv('data/potency_partial.csv')
+        start = int(partial['pair'].max()) + 1
+        partial = partial.dropna(subset=['molecule_chembl_id'])
+        rows = partial.to_dict('records')
+    for i in range(start, len(pairs)):
+        if i % 100 == 0:
+            print('  potency', i, 'of', len(pairs), time.strftime('%H:%M'))
+            save_partial(rows, columns, i - 1)
         drug = pairs[i]['molecule_chembl_id']
         target = pairs[i]['target_chembl_id']
         url = CHEMBL + 'activity.json?limit=1000&pchembl_value__isnull=false' \
@@ -206,10 +231,22 @@ def download_potency(pairs: list[dict]) -> None:
             rows.append({'molecule_chembl_id': drug,
                          'target_chembl_id': target,
                          'pchembl_value': a['pchembl_value'],
-                         'standard_type': a['standard_type']})
-    pd.DataFrame(rows, columns=['molecule_chembl_id', 'target_chembl_id',
-                                'pchembl_value', 'standard_type']).to_csv(
-        'data/potency.csv', index=False)
+                         'standard_type': a['standard_type'],
+                         'pair': i})
+    df = pd.DataFrame(rows, columns=columns)
+    df.drop(columns='pair').to_csv('data/potency.csv', index=False)
+
+
+def save_partial(rows: list[dict], columns: list[str], done: int) -> None:
+    """
+    Saves the potency rows downloaded so far to data/potency_partial.csv,
+    with an empty marker row recording that pairs up to done are
+    finished.
+    """
+    marker = {'molecule_chembl_id': None, 'target_chembl_id': None,
+              'pchembl_value': None, 'standard_type': None, 'pair': done}
+    df = pd.DataFrame(rows + [marker], columns=columns)
+    df.to_csv('data/potency_partial.csv', index=False)
 
 
 def download_trials(nct_ids: list[str]) -> None:
@@ -221,7 +258,15 @@ def download_trials(nct_ids: list[str]) -> None:
     tables = []
     for i in range(0, len(nct_ids), 100):
         url = TRIALS + '&filter.ids=' + ','.join(nct_ids[i:i + 100])
-        tables.append(pd.read_csv(url, storage_options=HEADERS))
+        for attempt in range(5):
+            try:
+                tables.append(pd.read_csv(url, storage_options=HEADERS))
+                break
+            except OSError:
+                print('  No answer from server, trying again in 10 seconds...')
+                time.sleep(10)
+        if i % 10000 == 0:
+            print('  trials', i, 'of', len(nct_ids), time.strftime('%H:%M'))
     df = pd.concat(tables)
     df = df[['NCT Number', 'Start Date', 'Study Status', 'Phases',
              'Sponsor', 'Funder Type']].copy()
@@ -258,13 +303,11 @@ def convert_orphan() -> None:
     data/orphan.csv.
     """
     df = pd.read_excel('data/orphan_designations.xlsx')
-    for column in df.columns:
-        if 'generic' in column.lower():
-            name_column = column
-        elif 'date' in column.lower() and 'designat' in column.lower():
-            date_column = column
-        elif 'status' in column.lower():
-            status_column = column
+    names = df.columns.str.lower()
+    name_column = df.columns[names.str.contains('generic')][0]
+    is_date = names.str.contains('date') & names.str.contains('designat')
+    date_column = df.columns[is_date][0]
+    status_column = df.columns[names.str.contains('status')][0]
     result = pd.DataFrame({'generic_name': df[name_column],
                            'designation_date': df[date_column],
                            'status': df[status_column]})
@@ -272,17 +315,36 @@ def convert_orphan() -> None:
 
 
 def main():
+    # Steps whose CSV file already exists are skipped, so the download
+    # can be restarted after an interruption without starting over.
+    socket.setdefaulttimeout(TIMEOUT)
     os.makedirs('data', exist_ok=True)
-    print('Downloading ChEMBL drugs...')
-    drug_ids = download_drugs()
-    print('Downloading trial links, targets and potency results...')
-    nct_ids = download_links(drug_ids)
-    pairs = download_targets(drug_ids)
-    download_potency(pairs)
-    print('Downloading ClinicalTrials.gov trials...')
-    download_trials(nct_ids)
-    print('Downloading SEC R&D data...')
-    download_sec()
+    if os.path.exists('data/drugs.csv'):
+        drug_ids = list(pd.read_csv('data/drugs.csv')['molecule_chembl_id'])
+    else:
+        print('Downloading ChEMBL drugs...')
+        drug_ids = download_drugs()
+    if os.path.exists('data/links.csv'):
+        nct_ids = list(pd.read_csv('data/links.csv')['nct_id'].unique())
+    else:
+        print('Downloading trial links...')
+        nct_ids = download_links(drug_ids)
+    if os.path.exists('data/targets.csv'):
+        targets = pd.read_csv('data/targets.csv')
+        pairs = targets[['molecule_chembl_id', 'target_chembl_id']]
+        pairs = pairs.drop_duplicates().to_dict('records')
+    else:
+        print('Downloading targets...')
+        pairs = download_targets(drug_ids)
+    if not os.path.exists('data/potency.csv'):
+        print('Downloading potency results...')
+        download_potency(pairs)
+    if not os.path.exists('data/trials.csv'):
+        print('Downloading ClinicalTrials.gov trials...')
+        download_trials(nct_ids)
+    if not os.path.exists('data/sec.csv'):
+        print('Downloading SEC R&D data...')
+        download_sec()
     convert_orphan()
     print('Done!')
 
